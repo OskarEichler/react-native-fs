@@ -195,6 +195,7 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
   NSError *error = nil;
   NSURL *url = [ReactNativeFs pathToUrl:filepath error:&error];
   if (error) return [[RNFSException fromError:error] reject:reject];
+  filepath = url.path;
 
   BOOL allowed = [url startAccessingSecurityScopedResource];
 
@@ -215,10 +216,14 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
     }
 
     @try {
-      NSFileHandle *fH = [NSFileHandle fileHandleForUpdatingAtPath:filepath];
-
-      [fH seekToEndOfFile];
-      [fH writeData:data];
+      NSFileHandle *fH = [NSFileHandle fileHandleForWritingToURL:url error:&error];
+      if (!fH) return [[RNFSException fromError:error] reject:reject];
+      @try {
+        [fH seekToEndOfFile];
+        [fH writeData:data];
+      } @finally {
+        [fH closeFile];
+      }
 
       return resolve(nil);
     } @catch (NSException *exception) {
@@ -282,6 +287,7 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
   NSError *error = nil;
   NSURL *url = [ReactNativeFs pathToUrl:filepath error:&error];
   if (error) return [[RNFSException fromError:error] reject:reject];
+  filepath = url.path;
 
   BOOL allowed = [url startAccessingSecurityScopedResource];
 
@@ -342,6 +348,7 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
   NSError *error = nil;
   NSURL *url = [ReactNativeFs pathToUrl:filepath error:&error];
   if (error) return [[RNFSException fromError:error] reject:reject];
+  filepath = url.path;
 
   BOOL allowed = [url startAccessingSecurityScopedResource];
 
@@ -362,7 +369,8 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
       return reject(@"EISDIR", @"EISDIR: illegal operation on a directory, read", nil);
     }
 
-    NSData *content = [[NSFileManager defaultManager] contentsAtPath:filepath];
+    NSData *content = [NSData dataWithContentsOfURL:url options:0 error:&error];
+    if (!content) return [[RNFSException fromError:error] reject:reject];
     NSString *base64Content = [content base64EncodedStringWithOptions:NSDataBase64EncodingEndLineWithLineFeed];
 
     resolve(base64Content);
@@ -393,11 +401,11 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
 
     NSError *error = nil;
 
-    NSFileAttributeType type;
-    BOOL success = [url getResourceValue:&type forKey:NSFileType error:&error];
+    NSNumber *isDirectory;
+    BOOL success = [url getResourceValue:&isDirectory forKey:NSURLIsDirectoryKey error:&error];
     if (!success) return [[RNFSException fromError:error] reject:reject];
 
-    if (type == NSFileTypeDirectory) {
+    if (isDirectory.boolValue) {
         return reject(@"EISDIR", @"EISDIR: illegal operation on a directory, read", nil);
     }
 
@@ -407,14 +415,16 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
         return reject(@"EISDIR", @"EISDIR: Could not open file for reading", error);
     }
 
-    // Seek to the position if there is one.
-    [file seekToFileOffset: (long)position];
-
     NSData *content;
-    if ((long)length > 0) {
-        content = [file readDataOfLength: (long)length];
-    } else {
-        content = [file readDataToEndOfFile];
+    @try {
+      [file seekToFileOffset: (long)position];
+      if ((long)length > 0) {
+          content = [file readDataOfLength: (long)length];
+      } else {
+          content = [file readDataToEndOfFile];
+      }
+    } @finally {
+      [file closeFile];
     }
 
     NSString *base64Content = [content base64EncodedStringWithOptions:NSDataBase64EncodingEndLineWithLineFeed];
@@ -585,7 +595,7 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
     NSFileManager *manager = [NSFileManager defaultManager];
 
     NSError *error = nil;
-    BOOL success = [manager moveItemAtPath:from toPath:into error:&error];
+    BOOL success = [manager moveItemAtURL:url toURL:[NSURL fileURLWithPath:into] error:&error];
 
     if (!success) return [[RNFSException fromError:error] reject:reject];
 
@@ -669,10 +679,11 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
   __block BOOL callbackFired = NO;
 
   params.completeCallback = ^(NSNumber* statusCode, NSNumber* bytesWritten, NSDictionary* headers, NSString* body) {
-    if (callbackFired) {
-      return;
+    @synchronized(self) {
+      if (callbackFired) return;
+      callbackFired = YES;
+      [self.downloaders removeObjectForKey:jobId.stringValue];
     }
-    callbackFired = YES;
 
     NSMutableDictionary* result = [[NSMutableDictionary alloc] initWithDictionary: @{@"jobId": jobId}];
     if (statusCode) {
@@ -691,10 +702,11 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
   };
 
   params.errorCallback = ^(NSError* error) {
-    if (callbackFired) {
-      return;
+    @synchronized(self) {
+      if (callbackFired) return;
+      callbackFired = YES;
+      [self.downloaders removeObjectForKey:jobId.stringValue];
     }
-    callbackFired = YES;
     return [[RNFSException fromError:error] reject:reject];
   };
 
@@ -721,22 +733,28 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
     };
   }
 
-  if (!self.downloaders) self.downloaders = [[NSMutableDictionary alloc] init];
-
   RNFSDownloader* downloader = [RNFSDownloader alloc];
+  @synchronized(self) {
+    if (!self.downloaders) self.downloaders = [[NSMutableDictionary alloc] init];
+    [self.downloaders setObject:downloader forKey:jobId.stringValue];
+  }
 
   NSString *uuid = [downloader downloadFile:params];
 
-  [self.downloaders setValue:downloader forKey:[jobId stringValue]];
-    if (uuid) {
-        if (!self.uuids) self.uuids = [[NSMutableDictionary alloc] init];
-        [self.uuids setValue:uuid forKey:[jobId stringValue]];
+  if (uuid) {
+    @synchronized(self) {
+      if (!self.uuids) self.uuids = [[NSMutableDictionary alloc] init];
+      [self.uuids setObject:uuid forKey:jobId.stringValue];
     }
+  }
 }
 
 - (void) stopDownload:(double)jobId
 {
-  RNFSDownloader* downloader = [self.downloaders objectForKey:[[NSNumber numberWithDouble:jobId] stringValue]];
+  RNFSDownloader* downloader;
+  @synchronized(self) {
+    downloader = [self.downloaders objectForKey:[[NSNumber numberWithDouble:jobId] stringValue]];
+  }
 
   if (downloader != nil) {
     [downloader stopDownload];
@@ -745,7 +763,10 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
 
 - (void) resumeDownload:(double)jobId
 {
-    RNFSDownloader* downloader = [self.downloaders objectForKey:[[NSNumber numberWithDouble:jobId] stringValue]];
+    RNFSDownloader* downloader;
+    @synchronized(self) {
+      downloader = [self.downloaders objectForKey:[[NSNumber numberWithDouble:jobId] stringValue]];
+    }
 
     if (downloader != nil) {
         [downloader resumeDownload];
@@ -756,7 +777,10 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject
 {
-    RNFSDownloader* downloader = [self.downloaders objectForKey:[[NSNumber numberWithDouble:jobId] stringValue]];
+    RNFSDownloader* downloader;
+    @synchronized(self) {
+      downloader = [self.downloaders objectForKey:[[NSNumber numberWithDouble:jobId] stringValue]];
+    }
 
     if (downloader != nil) {
         resolve([NSNumber numberWithBool:[downloader isResumable]]);
@@ -767,11 +791,13 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
 
 - (void) completeHandlerIOS:(double)jobId
 {
-    if (self.uuids) {
-        NSNumber *jid = [NSNumber numberWithDouble:jobId];
-        NSString *uuid = [self.uuids objectForKey:[jid stringValue]];
-      [RNFSBackgroundDownloads complete:uuid];
+    NSString *uuid;
+    @synchronized(self) {
+      NSString *key = [[NSNumber numberWithDouble:jobId] stringValue];
+      uuid = [self.uuids objectForKey:key];
+      [self.uuids removeObjectForKey:key];
     }
+    if (uuid) [RNFSBackgroundDownloads complete:uuid];
 }
 
 - (void) uploadFiles:(JS::NativeReactNativeFs::NativeUploadFileOptionsT &)options
@@ -798,7 +824,9 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
   bool hasProgressCallback = options.hasProgressCallback();
 
   params.completeCallback = ^(NSString* body, NSURLResponse *resp) {
-    [self.uploaders removeObjectForKey:[jobId stringValue]];
+    @synchronized(self) {
+      [self.uploaders removeObjectForKey:[jobId stringValue]];
+    }
 
     NSMutableDictionary* result = [[NSMutableDictionary alloc] initWithDictionary: @{@"jobId": jobId,
                                                                                      @"body": body}];
@@ -810,7 +838,9 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
   };
 
   params.errorCallback = ^(NSError* error) {
-    [self.uploaders removeObjectForKey:[jobId stringValue]];
+    @synchronized(self) {
+      [self.uploaders removeObjectForKey:[jobId stringValue]];
+    }
     return [[RNFSException fromError:error] reject:reject];
   };
 
@@ -828,18 +858,21 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
     };
   }
 
-  if (!self.uploaders) self.uploaders = [[NSMutableDictionary alloc] init];
-
   RNFSUploader* uploader = [RNFSUploader alloc];
+  @synchronized(self) {
+    if (!self.uploaders) self.uploaders = [[NSMutableDictionary alloc] init];
+    [self.uploaders setValue:uploader forKey:[jobId stringValue]];
+  }
 
   [uploader uploadFiles:params];
-
-  [self.uploaders setValue:uploader forKey:[jobId stringValue]];
 }
 
 - (void) stopUpload:(double)jobId
 {
-  RNFSUploader* uploader = [self.uploaders objectForKey:[[NSNumber numberWithDouble:jobId] stringValue]];
+  RNFSUploader* uploader;
+  @synchronized(self) {
+    uploader = [self.uploaders objectForKey:[[NSNumber numberWithDouble:jobId] stringValue]];
+  }
 
   if (uploader != nil) {
     [uploader stopUpload];
@@ -992,7 +1025,11 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
         if (result) {
 
             NSData *imageData = UIImageJPEGRepresentation(result, compression );
-            [imageData writeToFile:destination atomically:YES];
+            NSError *error = nil;
+            if (!imageData || ![imageData writeToFile:destination options:NSDataWritingAtomic error:&error]) {
+              if (!error) error = [NSError errorWithDomain:@"RNFS" code:501 userInfo:@{NSLocalizedDescriptionKey: @"Failed to encode asset image"}];
+              return [[RNFSException fromError:error] reject:reject];
+            }
             resolve(destination);
 
         } else {
@@ -1020,10 +1057,6 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
 // [PHAsset fetchAssetsWithALAssetURLs] is deprecated and not supported in Mac Catalyst
 # if !TARGET_OS_UIKITFORMAC && !TARGET_OS_OSX
   NSURL* url = [NSURL URLWithString:imageUri];
-  //unused?
-  //__block NSURL* videoURL = [NSURL URLWithString:destination];
-  __block NSError *error = nil;
-
   PHFetchResult *phAssetFetchResult = nil;
   if ([url.scheme isEqualToString:@"ph"]) {
       phAssetFetchResult = [PHAsset fetchAssetsWithLocalIdentifiers:@[[imageUri substringFromIndex: 5]] options:nil];
@@ -1032,47 +1065,28 @@ NSMutableDictionary<NSValue*,NSArray*> *pendingPickFilePromises;
   }
 
   PHAsset *phAsset = [phAssetFetchResult firstObject];
+  if (!phAsset) {
+    return reject(@"ENOENT", @"Could not find the requested video asset", nil);
+  }
 
   PHVideoRequestOptions *options = [[PHVideoRequestOptions alloc] init];
   options.networkAccessAllowed = YES;
   options.version = PHVideoRequestOptionsVersionOriginal;
   options.deliveryMode = PHVideoRequestOptionsDeliveryModeAutomatic;
 
-  dispatch_group_t group = dispatch_group_create();
-  dispatch_group_enter(group);
-
   [[PHImageManager defaultManager] requestAVAssetForVideo:phAsset options:options resultHandler:^(AVAsset *asset, AVAudioMix *audioMix, NSDictionary *info) {
-
-    if ([asset isKindOfClass:[AVURLAsset class]]) {
-      NSURL *url = [(AVURLAsset *)asset URL];
-      NSLog(@"Final URL %@",url);
-      BOOL writeResult = false;
-
-      if (@available(iOS 9.0, *)) {
-          NSURL *destinationUrl = [NSURL fileURLWithPath:destination relativeToURL:nil];
-          writeResult = [[NSFileManager defaultManager] copyItemAtURL:url toURL:destinationUrl error:&error];
-      } else {
-          NSData *videoData = [NSData dataWithContentsOfURL:url];
-          writeResult = [videoData writeToFile:destination options:NSDataWritingAtomic error:&error];
-      }
-
-      if(writeResult) {
-        NSLog(@"video success");
-      }
-      else {
-        NSLog(@"video failure");
-      }
-      dispatch_group_leave(group);
+    NSError *error = info[PHImageErrorKey];
+    if (error) return [[RNFSException fromError:error] reject:reject];
+    if (![asset isKindOfClass:[AVURLAsset class]]) {
+      return reject(@"EUNSPECIFIED", @"The requested video asset has no file URL", nil);
     }
+    NSURL *source = [(AVURLAsset *)asset URL];
+    NSURL *target = [NSURL fileURLWithPath:destination];
+    if (![[NSFileManager defaultManager] copyItemAtURL:source toURL:target error:&error]) {
+      return [[RNFSException fromError:error] reject:reject];
+    }
+    resolve(destination);
   }];
-  dispatch_group_wait(group,  DISPATCH_TIME_FOREVER);
-
-  if (error) {
-    NSLog(@"RNFS: %@", error);
-    return [[RNFSException fromError:error] reject:reject];
-  }
-
-  return resolve(destination);
 # else
   [[RNFSException NOT_IMPLEMENTED] reject:reject details:@"copyAssetsVideoIOS() is not supported for macOS"];
 # endif
